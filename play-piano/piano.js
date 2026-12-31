@@ -7,7 +7,7 @@
  *        natural   (piano1)：3 行 22 键 —— 低音1~7、中音1~7、高音1~7、倍高音1，全部自然音
  *        chromatic (piano2)：4 行 24 键 —— 中音1~7、高音1'~7'，加 #1 #2 #4 #5 #6 半音键
  *   3. 若当前键位与曲谱不匹配，自动点击键盘右侧的绿色「#」键位切换按钮，切换后重新识别
- *   4. 按曲谱节拍点击琴键弹奏
+ *   4. 按曲谱节拍点击琴键弹奏，支持和弦（多个音同时按下，脚本按低音到高音快速轮指完成）
  *
  * 曲谱脚本格式（放在同目录，可参考 花海.js）：
  *   module.exports = {
@@ -15,7 +15,8 @@
  *     artist: "演唱/作者",
  *     layout: "natural",   // 可选: "natural" 需要 piano1 | "chromatic" 需要 piano2 | "any"
  *     bpm: 75,
- *     notes: [ ["1", 1], ["2", 0.5], ["0", 1], ... ]  // 每项为 [音符, 拍数]
+ *     notes: [ ["1", 1], ["2", 0.5], ["0", 1], ... ],  // 主旋律轨：每项为 [音符/和弦, 拍数]
+ *     chords: [ ["1, 3 5", 2], ["4, 6 1", 2], ... ]     // 可选伴奏轨：与 notes 同一时间轴，从第 0 拍顺序累加拍数
  *   };
  *
  * 音符写法：
@@ -25,7 +26,19 @@
  *   1''        倍高音（简谱上加两点，piano1 顶排最右一键）
  *   #1 #2 ...  升半音（仅 piano2 / 4 行键位有）
  *   "0" / "-"  休止符
+ * 和弦写法（notes 轨和 chords 轨都支持，每个音高不同的键各按一次）：
+ *   ["1", "3", "5"]      数组形式
+ *   "1 3 5" / "1+3+5"    字符串形式（用空格、+ 或 & 分隔多个音）
+ *   例：["1'", "5", "1"] 或 "1' 5 1" 表示高音 1 与中音 5、1 同时发声
  * 拍数：1=四分音符，0.5=八分音符，0.25=十六分音符，0.75=附点八分，1.5=附点四分，2=二分音符
+ *
+ * 和弦版曲谱约定（花海 / 七里香 / 晴天 等）：
+ *   - notes 保留原主旋律；新增 chords 伴奏轨，每项 [和弦/单音, 拍数]，和弦音写在低音/中音区
+ *   - 播放时把同拍的主旋律音与伴奏和弦合并成一个事件：优先用多指手势 gestures() 把整组音
+ *     同时按下并按住（默认 60ms）后一起抬起，形成真正的柱式和弦；若环境不支持多指手势，
+ *     则退化为从低音到高音依次快速轮指；同音高会自动去重
+ *   - 落后于节拍时不连发追赶，而是整体顺延，避免后一个音把前一个音吞掉
+ *   - chords 轨里的 "0" 表示该段时间不弹伴奏
  *
  * 使用步骤：
  *   1. AutoJs6 中开启无障碍服务，并允许截屏
@@ -40,7 +53,11 @@ var CONFIG = {
   darkLum: 85,            // 暗色像素亮度阈值（琴键描边/半音键）
   regionX: [0.14, 0.93],  // 键盘区域占画面宽度的比例
   regionY: [0.52, 0.95],  // 键盘区域占画面高度的比例
-  tapPressMs: 45,         // 每次点击琴键按下的时长(ms)
+  tapPressMs: 90,         // 单音点击琴键按下的时长(ms)
+  chordPressMs: 120,      // 和弦整体按住时长(ms)（多指同时按下；退化为轮指时为每个音时长）
+  chordMinPressMs: 30,    // 和弦/轮指被快速音符压缩时允许的最短按下时长(ms)
+  useMultiTouch: true,    // 和弦使用多指手势同时按下（gestures()），环境不支持或想要轮指时改 false
+  catchUpToleranceMs: 20, // 落后节拍超过该值(ms)时不连发追赶，整体顺延（防止连发吞音）
   startDelayMs: 250,      // 开始弹奏前的缓冲(ms)
   switchWaitMs: 900,      // 点击键位切换按钮后等待界面刷新(ms)
   switchRegion: [0.80, 0.22, 0.99, 0.64], // 键位切换按钮搜索区域（占画面比例 x0,y0,x1,y1）
@@ -510,15 +527,145 @@ function isArray(v) {
   return Object.prototype.toString.call(v) === "[object Array]";
 }
 
-function isSongModule(m) {
-  if (!m || typeof m !== "object") return false;
-  if (!isArray(m.notes) || m.notes.length === 0) return false;
-  for (var i = 0; i < m.notes.length; i++) {
-    var ev = m.notes[i];
+/* ============================================================
+ * 三、曲谱解析：音符 / 和弦 / 多轨时间轴合并（纯函数，便于测试）
+ * ============================================================ */
+
+function isRestNote(v) {
+  var s = String(v).trim();
+  return s === "0" || s === "-";
+}
+
+/**
+ * 把一项音符/和弦解析为音名数组（已去重）
+ * 支持：
+ *   "1" / "1'" / "5," / "#4"    单个音
+ *   ["1", "3", "5"]             数组和弦
+ *   "1 3 5" / "1+3+5" / "1&3&5" 字符串和弦
+ *   "0" / "-"                   休止，返回 []
+ */
+function parseChord(value) {
+  var out = [];
+  function add(v) {
+    if (v === null || v === undefined) return;
+    if (isArray(v)) {
+      for (var i = 0; i < v.length; i++) add(v[i]);
+      return;
+    }
+    var s = String(v).trim();
+    if (!s || isRestNote(s)) return;
+    var parts = s.split(/[\s+&]+/);
+    for (var j = 0; j < parts.length; j++) {
+      var p = parts[j].trim();
+      if (!p || isRestNote(p)) continue;
+      if (out.indexOf(p) < 0) out.push(p);
+    }
+  }
+  add(value);
+  return out;
+}
+
+/**
+ * 音高序号（用于和弦从低到高排序）
+ * 低音区 1,~7, = -6~0；中音区 1~7 = 1~7；高音区 1'~7' = 8~14；倍高音 1'' = 15
+ */
+function noteRank(name) {
+  var m = /^([#b]?)([1-7])('{0,2}|,{0,2})?$/.exec(String(name).trim());
+  if (!m) return 0;
+  var acc = m[1] === "#" ? 0.5 : (m[1] === "b" ? -0.5 : 0);
+  var deg = parseInt(m[2], 10);
+  var oct = 0;
+  if (m[3]) oct = m[3].charAt(0) === "'" ? m[3].length : -m[3].length;
+  return oct * 7 + deg + acc;
+}
+
+/**
+ * 把一条顺序轨（notes 或 chords）展开成带拍位的事件列表，返回该轨总拍数
+ */
+function collectTrackEvents(track, source, raw) {
+  var t = 0;
+  if (!isArray(track)) return 0;
+  for (var i = 0; i < track.length; i++) {
+    var ev = track[i];
+    if (!isArray(ev) || ev.length < 2) continue;
+    var notes = parseChord(ev[0]);
+    var beats = Number(ev[1]);
+    if (!(beats > 0)) continue;
+    if (notes.length > 0) raw.push({ time: t, notes: notes, source: source });
+    t += beats;
+  }
+  return t;
+}
+
+/**
+ * 合并主旋律轨 notes 与伴奏轨 chords：
+ *   - 两轨均从第 0 拍开始，各自顺序累加拍数
+ *   - 同一拍位（误差 1e-3 拍内）的音符合并为一个和弦事件，相同音高去重
+ *   - 和弦内音按音高从低到高排序（低音 → 高音轮指）
+ * @return { events: [{ time, notes }], beats: 总拍数, hasChords: 是否带伴奏轨 }
+ */
+function buildEvents(song) {
+  var raw = [];
+  var melodyBeats = collectTrackEvents(song && song.notes, "melody", raw);
+  var chordBeats = collectTrackEvents(song && song.chords, "chord", raw);
+  raw.sort(function (a, b) { return a.time - b.time; });
+
+  var events = [];
+  for (var i = 0; i < raw.length; i++) {
+    var r = raw[i];
+    var last = events.length ? events[events.length - 1] : null;
+    if (last && Math.abs(r.time - last.time) < 1e-3) {
+      for (var j = 0; j < r.notes.length; j++) {
+        if (last.notes.indexOf(r.notes[j]) < 0) last.notes.push(r.notes[j]);
+      }
+    } else {
+      events.push({ time: r.time, notes: r.notes.slice() });
+    }
+  }
+  for (var k = 0; k < events.length; k++) {
+    events[k].notes.sort(function (a, b) { return noteRank(a) - noteRank(b); });
+  }
+  return { events: events, beats: Math.max(melodyBeats, chordBeats), hasChords: chordBeats > 0 };
+}
+
+/**
+ * 收集曲谱（含 notes 与 chords 两轨）中出现的所有音名（去重，按首次出现顺序）
+ */
+function collectSongNotes(song) {
+  var list = [];
+  var seen = {};
+  function scan(track) {
+    if (!isArray(track)) return;
+    for (var i = 0; i < track.length; i++) {
+      var notes = parseChord(track[i] && track[i][0]);
+      for (var j = 0; j < notes.length; j++) {
+        if (!seen[notes[j]]) {
+          seen[notes[j]] = true;
+          list.push(notes[j]);
+        }
+      }
+    }
+  }
+  scan(song && song.notes);
+  scan(song && song.chords);
+  return list;
+}
+
+function isValidTrack(track) {
+  if (!isArray(track) || track.length === 0) return false;
+  for (var i = 0; i < track.length; i++) {
+    var ev = track[i];
     if (!isArray(ev) || ev.length < 2) return false;
-    if (typeof ev[0] !== "string") return false;
+    if (typeof ev[0] !== "string" && !isArray(ev[0])) return false;
     if (typeof ev[1] !== "number" || !(ev[1] > 0)) return false;
   }
+  return true;
+}
+
+function isSongModule(m) {
+  if (!m || typeof m !== "object") return false;
+  if (!isValidTrack(m.notes)) return false;
+  if (m.chords !== undefined && m.chords !== null && !isValidTrack(m.chords)) return false;
   return true;
 }
 
@@ -566,6 +713,7 @@ function scanSongs(dir, selfName) {
       if (mod.artist) title += " - " + mod.artist;
       if (mod.layout === "natural") title += " [piano1·自然音]";
       else if (mod.layout === "chromatic") title += " [piano2·半音]";
+      if (isArray(mod.chords) && mod.chords.length > 0) title += " [和弦版]";
 
       songs.push({ title: title, file: base, song: mod });
     } catch (e) {
@@ -577,15 +725,10 @@ function scanSongs(dir, selfName) {
 }
 
 function findMissingNotes(song, keys) {
+  var names = collectSongNotes(song);
   var missing = [];
-  var seen = {};
-  for (var i = 0; i < song.notes.length; i++) {
-    var n = song.notes[i][0];
-    if (!n || n === "0" || n === "-") continue;
-    if (!keys[n] && !seen[n]) {
-      seen[n] = true;
-      missing.push(n);
-    }
+  for (var i = 0; i < names.length; i++) {
+    if (!keys[names[i]]) missing.push(names[i]);
   }
   return missing;
 }
@@ -638,41 +781,116 @@ function switchLayout(song, info, shot) {
   return { info: info, shot: shot };
 }
 
+/**
+ * 多指手势模式下整个和弦的按住时长：默认 chordPressMs；
+ * 若和弦之后紧接着快速音符，则压缩到不超过 gapMs - 30，避免压到下一个音
+ */
+function chordGestureDuration(gapMs) {
+  var p = CONFIG.chordPressMs;
+  if (typeof gapMs === "number" && isFinite(gapMs) && gapMs > 0) {
+    var fit = Math.floor(gapMs - 30);
+    if (fit < p) p = fit;
+  }
+  if (p < CONFIG.chordMinPressMs) p = CONFIG.chordMinPressMs;
+  if (p > CONFIG.chordPressMs) p = CONFIG.chordPressMs;
+  return p;
+}
+
+/**
+ * 计算轮指模式下和弦中每个音的按下时长：默认 chordPressMs；
+ * 若和弦之后紧接着快速音符（如十六分音符），则压缩按压力度/时长，避免拖拍
+ */
+function chordPressDuration(noteCount, gapMs) {
+  var p = CONFIG.chordPressMs;
+  if (typeof gapMs === "number" && isFinite(gapMs) && gapMs > 0) {
+    var fit = Math.floor((gapMs - 30) / noteCount);
+    if (fit < p) p = fit;
+  }
+  if (p < CONFIG.chordMinPressMs) p = CONFIG.chordMinPressMs;
+  if (p > CONFIG.chordPressMs) p = CONFIG.chordPressMs;
+  return p;
+}
+
+/**
+ * 把一组琴键坐标打包成 gestures() 的多指手势参数：
+ * 每个音一根手指，同时按下并原地保持 durationMs 后抬起
+ * 每根手指格式：[delay, duration, [x1,y1], [x2,y2]]（两点重合 = 原地按住）
+ */
+function buildChordStrokes(points, durationMs) {
+  var strokes = [];
+  for (var i = 0; i < points.length; i++) {
+    var x = Math.round(points[i].x);
+    var y = Math.round(points[i].y);
+    strokes.push([0, durationMs, [x, y], [x, y]]);
+  }
+  return strokes;
+}
+
+/**
+ * 弹奏一个和弦事件：优先一次多指手势同时按下整组琴键；
+ * 环境不支持多指手势或 CONFIG.useMultiTouch=false 时回退为逐音 press 轮指
+ */
+function pressChord(points, gestureMs, fallbackMs) {
+  if (CONFIG.useMultiTouch && points.length > 1 && typeof gestures === "function") {
+    try {
+      var ok = gestures.apply(null, buildChordStrokes(points, gestureMs));
+      if (ok !== false) return true;
+    } catch (e) {}
+  }
+  for (var i = 0; i < points.length; i++) {
+    tapPoint(points[i].x, points[i].y, fallbackMs);
+  }
+  return false;
+}
+
 function playSong(song, keys) {
   var bpm = song.bpm || 75;
   var beatMs = 60000 / bpm;
+  var built = buildEvents(song);
   var events = [];
-  var t = 0;
-  for (var i = 0; i < song.notes.length; i++) {
-    var ev = song.notes[i];
-    var note = ev[0];
-    var beats = ev[1];
-    if (note !== "0" && note !== "-" && keys[note]) {
-      events.push({ time: t, key: keys[note] });
+  for (var i = 0; i < built.events.length; i++) {
+    var ev = built.events[i];
+    var points = [];
+    for (var j = 0; j < ev.notes.length; j++) {
+      var pt = keys[ev.notes[j]];
+      if (pt) points.push(pt);
     }
-    t += beats;
+    if (points.length > 0) events.push({ time: ev.time, points: points });
   }
   if (events.length === 0) {
     toast("曲谱没有可弹奏的音符");
     return;
   }
 
-  var pressMs = CONFIG.tapPressMs;
   var startAt = Date.now() + CONFIG.startDelayMs;
   toast("开始弹奏：" + (song.name || ""));
-  for (var j = 0; j < events.length; j++) {
-    var e = events[j];
+  for (var k = 0; k < events.length; k++) {
+    var e = events[k];
     var target = startAt + e.time * beatMs;
-    var wait = target - Date.now();
-    if (wait > 0) sleep(wait);
-    tapPoint(e.key.x, e.key.y, pressMs);
+    var now = Date.now();
+    if (target > now) {
+      sleep(target - now);
+    } else if (now - target > CONFIG.catchUpToleranceMs) {
+      // 已经落后于节拍：不连发追赶，整体顺延，让后续音符仍保持原有间隔
+      startAt += now - target;
+    }
+    if (e.points.length === 1) {
+      tapPoint(e.points[0].x, e.points[0].y, CONFIG.tapPressMs);
+    } else {
+      // 和弦：points 已按音高从低到高排序；优先多指同时按下，否则逐音轮指
+      var gapMs = null;
+      if (k + 1 < events.length) gapMs = (events[k + 1].time - e.time) * beatMs;
+      var gestureMs = chordGestureDuration(gapMs);
+      var fallbackMs = chordPressDuration(e.points.length, gapMs);
+      pressChord(e.points, gestureMs, fallbackMs);
+    }
   }
   sleep(300);
   toast("演奏完毕：" + (song.name || ""));
 }
 
 /* ============================================================
- * 三、主流程
+ * 四、主流程
  * ============================================================ */
 
 function main() {
@@ -772,11 +990,15 @@ function main() {
 
   // 6. 确认后开始弹奏
   var bpm = song.bpm || 75;
-  var totalBeats = 0;
-  for (var b = 0; b < song.notes.length; b++) totalBeats += song.notes[b][1];
-  var sec = Math.round(totalBeats * 60 / bpm);
+  var built = buildEvents(song);
+  var chordCount = 0;
+  for (var c = 0; c < built.events.length; c++) {
+    if (built.events[c].notes.length > 1) chordCount++;
+  }
+  var sec = Math.round(built.beats * 60 / bpm);
   var summary = "识别结果：" + describeLayout(info.layout) + "，" + info.keyCount + " 个键\n" +
     "曲目：" + (song.name || "") + (song.artist ? " - " + song.artist : "") + "\n" +
+    (built.hasChords ? "伴奏：和弦版（" + chordCount + " 处和弦/和声音组）\n" : "") +
     "速度：" + bpm + " BPM，时长约 " + Math.floor(sec / 60) + " 分 " + (sec % 60) + " 秒\n" +
     "点击「确定」立即开始弹奏，弹奏期间请勿切换界面。";
   if (!dialogs.confirm("准备就绪", summary)) {
@@ -798,7 +1020,15 @@ if (__IS_AUTOJS__) {
     detectPiano: detectPiano,
     detectSwitchButton: detectSwitchButton,
     clusterRows: clusterRows,
+    parseChord: parseChord,
+    noteRank: noteRank,
+    buildEvents: buildEvents,
+    collectSongNotes: collectSongNotes,
+    isSongModule: isSongModule,
     findMissingNotes: findMissingNotes,
+    chordGestureDuration: chordGestureDuration,
+    buildChordStrokes: buildChordStrokes,
+    pressChord: pressChord,
     CONFIG: CONFIG
   };
 }
