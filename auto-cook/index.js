@@ -4,6 +4,7 @@
  * 作用:
  *   本脚本只负责从 GitHub 仓库拉取远程主脚本 main.js，
  *   缓存到本地目录（脚本同级的 .remote-auto-cook/），然后执行远程主脚本。
+ *   若该缓存目录无法创建，则回退为直接缓存到启动入口脚本的同目录。
  *   4 张模板图片不再缓存到本地，由 main.js 运行时直接从远程 URL 加载到内存。
  *   远程主脚本更新后，重新运行本启动器即可自动获取最新版本，无需手动拷贝。
  *
@@ -159,6 +160,35 @@ function saveFile(dest, bytes) {
   }
 }
 
+/**
+ * 确保目录本身存在。
+ * 注意 files.ensureDir(path) 的语义是“确保 path 所在目录存在”（相当于取父目录），
+ * 传入目录路径时必须追加 "/"，否则会漏建最后一级目录。
+ */
+function ensureDirExists(dir) {
+  if (!dir) throw new Error("无效目录路径");
+  try {
+    if (files.exists(dir)) {
+      if (!files.isDir(dir)) throw new Error("路径已存在但不是目录: " + dir);
+      return;
+    }
+    files.ensureDir(dir + "/");
+    if (!files.exists(dir)) {
+      // 兜底：通过 Java File 递归创建
+      try {
+        var f = new java.io.File(dir);
+        if (!f.exists()) f.mkdirs();
+      } catch (e) { /* ignore */ }
+    }
+  } catch (e) {
+    if (e && String(e.message || e).indexOf("路径已存在但不是目录") >= 0) throw e;
+    log("创建目录异常 " + dir + ": " + e);
+  }
+  if (!files.exists(dir) || !files.isDir(dir)) {
+    throw new Error("无法创建缓存目录: " + dir);
+  }
+}
+
 /** 校验缓存目录中的文件是否可用 */
 function hasCachedFile(path) {
   try {
@@ -172,11 +202,29 @@ function hasCachedFile(path) {
 /* ======================== 同步与启动 ======================== */
 
 /**
+ * 确定缓存目录：优先使用启动器同级的 .remote-auto-cook/；
+ * 若该目录无法创建，则回退为启动入口脚本所在目录本身。
+ */
+function resolveCacheDir(launcherDir) {
+  var preferred = files.join(launcherDir, CONFIG.cacheDirName);
+  try {
+    ensureDirExists(preferred);
+    return { dir: preferred, fallback: false };
+  } catch (e) {
+    log("无法创建缓存目录 " + preferred + " (" + (e && e.message ? e.message : e) +
+      ")，回退为启动入口同目录: " + launcherDir);
+    ensureDirExists(launcherDir);
+    return { dir: launcherDir, fallback: true };
+  }
+}
+
+/**
  * 拉取全部远程文件到本地缓存。
  * 已是最新时覆盖更新；个别文件下载失败时回退到旧缓存；主脚本缺失则抛错。
  */
 function syncRemoteCode(cacheDir) {
-  files.ensureDir(cacheDir);
+  ensureDirExists(cacheDir);
+
   var failed = [];
   var updated = 0;
 
@@ -215,13 +263,16 @@ function syncRemoteCode(cacheDir) {
 
 function main() {
   var launcherDir = getLauncherDir();
-  var cacheDir = files.join(launcherDir, CONFIG.cacheDirName);
   log("启动器目录: " + launcherDir);
-  log("缓存目录: " + cacheDir);
+  var cacheInfo = resolveCacheDir(launcherDir);
+  var cacheDir = cacheInfo.dir;
+  log("缓存目录: " + cacheDir + (cacheInfo.fallback ? "（回退：启动入口同目录）" : ""));
 
   var result = syncRemoteCode(cacheDir);
 
-  if (result.updated === CONFIG.files.length) {
+  if (cacheInfo.fallback) {
+    showTip("无法创建缓存目录，已缓存到脚本同目录");
+  } else if (result.updated === CONFIG.files.length) {
     showTip("远程脚本已更新，正在启动…");
   }
 

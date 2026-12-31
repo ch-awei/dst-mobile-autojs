@@ -541,7 +541,8 @@ function saveDebugShot(tag) {
   if (!CONFIG.saveDebugShot || !scriptDir) return;
   try {
     var dir = files.join(scriptDir, "debug");
-    files.ensureDir(dir);
+    // ensureDir 语义是确保 path 的父目录存在，需以 / 结尾才会创建 debug 目录本身
+    files.ensureDir(dir + "/");
     var path = files.join(dir, tag + "_" + Date.now() + ".png");
     var screen = images.captureScreen();
     if (screen) {
